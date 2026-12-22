@@ -1,0 +1,4 @@
+build/
+fw/build/
+sim/build/
+__pycache__/
