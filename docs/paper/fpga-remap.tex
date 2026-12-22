@@ -1,0 +1,456 @@
+\documentclass[10pt,twocolumn]{article}
+\usepackage[margin=0.75in,columnsep=0.25in]{geometry}
+\usepackage[T1]{fontenc}
+\usepackage{lmodern}
+\usepackage{booktabs}
+\usepackage{url}
+\usepackage{graphicx}
+\raggedbottom
+\title{FPGA Implementation of a Session Unique RISCV ISA Remapping System}
+\author{Anonymous authors}
+\date{Conference paper draft}
+
+\begin{document}
+\maketitle
+
+\begin{abstract}
+DeadDialect gives every boot session of a RISC-V system its own dialect of
+the instruction set: a seed selects permutations of the major opcodes, of
+21 registers and of the system-call numbers, and every legitimate binary is
+rewritten into that dialect and stamped with a 24-bit fingerprint. Until now
+the dialect was enforced by a patched QEMU emulator. We move enforcement
+into hardware on a Xilinx ZCU102. An unmodified PicoRV32 core fetches
+through two core-independent units: a table-driven un-permuter that
+reverses the opcode and register layers, and a fingerprint guard that
+inspects the two words at the reset vector. The keyring is a block of
+registers written by the Arm processing system, so rotating the session
+takes 163 register writes and no new bitstream. One seed produces the same
+session in QEMU and on the FPGA. Nine scenarios, covering legitimate
+programs, standard binaries, foreign-session binaries and malware before
+and after a key rotation, behave identically in simulation and on the
+board; in strict mode no word of a foreign program reaches the decoder.
+Remapping adds no cycles, the DeadDialect logic uses 1,895 LUTs against
+1,026 for the core, and the design meets timing at 100\,MHz. The
+experiments also show that the register layer alone cannot stop a
+self-contained program, because a consistent renaming preserves its meaning.
+\end{abstract}
+
+\section{Introduction}
+
+An instruction set is a public contract. Every compiler, every library and
+every piece of malware agrees on what each encoding means, and that
+agreement is what lets an attacker write a payload once and run it on any
+machine with the same architecture. Instruction set randomization (ISR)
+breaks the agreement: if each machine, or each session, interprets
+encodings differently, code that was not prepared for that interpretation
+executes as nonsense~\cite{kc03,barrantes03}.
+
+DeadDialect is a session-unique ISR scheme for RISC-V. At each boot it
+draws a seed and derives three independent permutations, of opcodes,
+registers and system-call numbers, together with a fingerprint that every
+legitimate binary carries. Binaries compiled for one session are rejected in
+the next, so a payload that survives a reboot speaks a ``dead dialect''.
+The existing implementation enforces the dialect inside a patched QEMU 8.2
+emulator~\cite{qemu} that boots Alpine Linux.
+
+Emulation is a convenient prototype but a weak deployment target: it is
+slow, and the enforcement lives in a large piece of software. This paper
+enforces the dialect on the instruction fetch path of a real core, without
+modifying the core, bit-compatible with the QEMU sessions, with key
+rotation that needs no new bitstream, and with a structure that carries
+over from the small PicoRV32~\cite{picorv32} used here to the Linux-capable
+CVA6~\cite{cva6}. We contribute two core-independent RTL units, an
+un-permuter and a fingerprint guard whose strict mode blocks a foreign
+program before any of its instructions are decoded; a complete ZCU102
+system and tool flow driven by the same seed as the QEMU flow; and an
+evaluation of nine scenarios in simulation and on hardware, with the area,
+timing and performance cost.
+
+\paragraph{Threat model.} The attacker can place code in the target's
+memory and have it fetched, for example a malicious binary or a payload
+that persists across reboots. The attacker knows the design and the
+standard encoding but not the current seed. The keyring registers and the
+PS that writes them are trusted. Code-reuse attacks~\cite{shacham07},
+which run existing, correctly encoded instructions, are outside the scope
+of any ISR scheme (Section~\ref{sec:disc}).
+
+\section{Background: DeadDialect}
+
+\begin{figure*}[t]
+\centering
+\includegraphics[width=0.92\textwidth]{figures/fig1-deaddialect.pdf}
+\caption{DeadDialect. A per-boot seed yields three permutations and a
+fingerprint. The rewriter turns a standard binary into a session binary that
+begins with two fingerprint no-ops, and the enforcement point, the patched
+QEMU or, in this work, the FPGA fetch path, runs only binaries of the
+current session.}
+\label{fig:dd}
+\end{figure*}
+
+DeadDialect (Figure~\ref{fig:dd}) has three remapping layers and a fingerprint.
+
+\paragraph{Opcode layer.} The 7-bit major opcode field of a 32-bit RISC-V
+instruction is permuted among twelve classes: \texttt{OP}, \texttt{OP-IMM},
+\texttt{LOAD}, \texttt{STORE}, \texttt{BRANCH}, \texttt{JAL}, \texttt{JALR},
+\texttt{LUI}, \texttt{AUIPC}, \texttt{MISC-MEM}, \texttt{OP-32} and
+\texttt{OP-IMM-32}. \texttt{SYSTEM} (0x73) is never permuted. The
+permutation is drawn from a generator seeded with the session seed, giving
+$12! \approx 2^{29}$ possibilities.
+
+\paragraph{Register layer.} Twenty-one of the 32 integer registers are
+permuted, about $2^{65}$ possibilities. The remaining eleven,
+\texttt{zero}, \texttt{ra}, \texttt{sp} and the argument registers
+\texttt{a0}--\texttt{a7}, are frozen so that calling conventions and the
+kernel interface are unchanged. The rewriter consults a table of which
+fields are registers for each standard opcode: \texttt{rd} only for
+\texttt{LUI}, \texttt{AUIPC} and \texttt{JAL}; \texttt{rs1} and \texttt{rs2}
+only for stores and branches; and so on. Immediate bits are never touched.
+
+\paragraph{System-call layer.} The 436 Linux system-call numbers are
+permuted and translated back by QEMU's system-call handler.
+
+\paragraph{Fingerprint.} Each binary begins with two instructions of the
+form \texttt{addi x0,x0,$N$}. They are architectural no-ops, and their two
+12-bit immediates carry a 24-bit fingerprint, the first three bytes of
+SHA-256 of the seed. QEMU searches the first eight instructions of a
+program for the pair and raises \texttt{SIGILL} if the keyring is active and
+the pair is missing or wrong, or if the keyring is empty and a pair is
+present.
+
+The rewriter applies the register permutation and inserts the fingerprint
+on the standard encoding, then applies the opcode permutation to every
+word, including the fingerprint words. Decoding must therefore undo the
+opcode layer first and the register layer second.
+
+\section{Hardware Architecture}
+
+Figure~\ref{fig:arch} shows the system. The Zynq UltraScale+ PS runs
+PetaLinux and reaches the PL through two AXI master ports and an AXI
+SmartConnect. One path leads to a 64\,KiB true dual-port block RAM that
+holds the program and data of the soft core; the PS writes images through
+one port and the core uses the other. The second path leads to the
+DeadDialect control block. The core sees only its own memory: its reset
+vector is address~0, its stack starts at 0xFF00, and a 256-byte mailbox at
+the top of memory returns a message, a result word and a completion marker
+to the PS.
+
+\begin{figure*}[t]
+\centering
+\includegraphics[width=0.9\textwidth]{figures/fig2-fpga.pdf}
+\caption{The ZCU102 implementation. The PS loads the program into block RAM
+and the session keyring into \texttt{dd\_ctrl\_axil}. Instruction fetches
+pass through \texttt{dd\_remap}; \texttt{dd\_fp\_guard} watches the
+opcode-restored stream and replaces blocked words with an illegal
+instruction. Data accesses bypass both units.}
+\label{fig:arch}
+\end{figure*}
+
+\subsection{Un-permuter}
+
+\texttt{dd\_remap} is a purely combinational unit with two flattened lookup
+tables: a 128-entry, 7-bit reverse opcode table and a 32-entry, 5-bit
+reverse register table. For a 32-bit instruction it first replaces bits
+[6:0] with the standard opcode from the opcode table. It then decodes the
+standard opcode with the same field table as the QEMU patch and the
+rewriter, and passes each of \texttt{rd}, \texttt{rs1} and \texttt{rs2}
+that is a register field through the register table. It outputs both the
+fully restored word and the word after the opcode layer only, which the
+guard uses. Encodings whose low two bits are not \texttt{11} are compressed
+instructions and pass through unchanged, as in QEMU.
+
+The opcode table covers all 128 field values, so more classes can be
+permuted without a hardware change; identity tables make the unit
+transparent.
+
+\subsection{Fingerprint guard}
+
+\texttt{dd\_fp\_guard} watches the instruction stream after the core leaves
+reset. It looks for two consecutive \texttt{addi x0,x0,imm} words, that is,
+words whose low 20 bits are 0x00013 after the opcode layer has been undone.
+Its decision follows QEMU's: with an active keyring, a matching pair runs
+and a mismatched or absent pair blocks; with an empty keyring, a pair
+blocks and its absence runs. The decision is made once and then held.
+
+In QEMU mode the guard allows a window of up to eight instructions before
+it decides that a program has no fingerprint. In strict mode, the default,
+the first non-fingerprint word is blocked whenever the keyring is active;
+since the rewriter places the pair at the reset vector, no instruction of
+an unfingerprinted program reaches the decoder. The \texttt{block\_now}
+output is combinational, so it applies to the word being fetched, which is
+replaced with 0x00000000, an illegal instruction. The core traps and halts,
+and every later fetch stays blocked.
+
+\subsection{Keyring and control registers}
+
+\texttt{dd\_ctrl\_axil} is an AXI4-Lite slave in a 4\,KiB window
+(Table~\ref{tab:regs}). The tables are writable registers that reset to
+identity. A session load holds the core in reset, writes the fingerprint,
+128 opcode entries and 32 register entries, and releases the core: 163
+writes, with no change to the bitstream.
+
+\begin{table}[t]
+\centering
+\footnotesize
+\caption{Register map of \texttt{dd\_ctrl\_axil} at 0xA0010000.}
+\label{tab:regs}
+\begin{tabular}{@{}lll@{}}
+\toprule
+Offset & Name & Contents \\
+\midrule
+0x000 & CTRL & run, remap, FP on, strict, window \\
+0x004 & STATUS & FP valid, checked, blocked, trap \\
+0x008 & FP & session fingerprint (24 bits) \\
+0x00C & BIN\_FP & fingerprint found in binary \\
+0x010 & FETCHES & completed instruction fetches \\
+0x014 & CYCLES & core clocks since release \\
+0x018 & ID & 0x44440001 \\
+0x01C & DELIVERED & fetches not blocked \\
+0x200 & OPMAP[128] & reverse opcode table \\
+0x400 & REGMAP[32] & reverse register table \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\subsection{Core adapter}
+
+The PicoRV32 RTL is the unmodified upstream code, included as a git
+submodule. We configure it for RV32I without compressed instructions,
+multiply, divide or interrupts, and with illegal-instruction and misaligned
+access traps enabled. Its native memory interface marks instruction fetches
+with the \texttt{mem\_instr} signal. The adapter therefore filters read
+data only when \texttt{mem\_instr} is set: such a word goes through
+\texttt{dd\_remap}, or is forced to zero when the guard blocks it. Loads,
+stores and data reads of the program image are untouched, so constant data
+in the image needs no rewriting. The block RAM answers with one cycle of
+latency, and accesses outside the 64\,KiB range complete with zero data so
+that a wild pointer cannot stall the bus.
+
+For CVA6, the un-permuter would sit in the frontend before realignment
+and decode, and, because CVA6 fetches speculatively, the guard would observe
+committed rather than fetched instructions. Under Linux, CVA6 would also
+bring back the system-call layer.
+
+\subsection{Software flow}
+
+The host tool \texttt{dd\_rewrite.py} imports the opcode, register and
+fingerprint generators and the register rewriter from the DeadDialect
+repository rather than reimplementing them. For a seed it writes the FPGA
+keyring and, optionally, the \texttt{map} and \texttt{register\_keyring}
+files that QEMU reads, so one seed defines the same session on both
+platforms. It rewrites \texttt{.text} of a bare-metal RV32I image, replacing
+two placeholder words in the startup code with the fingerprint. On the
+board, a Python loader uses \texttt{/dev/mem} to hold the core, clear all
+64\,KiB, load and verify the image, write the keyring, release the core and
+poll for completion or a trap.
+
+\section{Evaluation Method}
+
+\begin{figure*}[t]
+\centering
+\includegraphics[width=0.72\textwidth]{figures/fig3-testsetup.pdf}
+\caption{Test setup. One host flow builds the images and keyrings for both
+RTL simulation and the board; the bitstream is loaded over JTAG and the
+scenarios run from PetaLinux on the board. A shared scenario table applies
+the same pass rules to both.}
+\label{fig:setup}
+\end{figure*}
+
+We built two programs. \texttt{hello} writes a greeting to the mailbox and
+computes a checksum over it using twelve values kept live at once, so that
+any error in register mapping changes the result. \texttt{malware} stands
+for a hostile program: it writes \texttt{MALWARE EXECUTED} and the result
+0xBADC0DE5. Two sessions were derived from seeds 1001 (session~A,
+fingerprint 0xFE675F) and 2002 (session~B, fingerprint 0x6C94E3). The
+rewrite changes 119 of the 131 words of the \texttt{hello} image under
+session~A, and 121 words differ between the A and B images.
+
+Nine scenarios (Table~\ref{tab:scen}) combine a program image with a
+keyring. Scenario T8 pairs session~A's opcode table and fingerprint with
+session~B's register table. Scenario T9 runs in QEMU mode with an
+identity keyring that holds only a fingerprint, reproducing the emulator's
+fingerprint-only check. A single scenario file drives both the simulator
+and the board (Figure~\ref{fig:setup}), so the two cannot diverge.
+
+The RTL was simulated with Icarus Verilog~12 using a testbench that models
+the block RAM and drives the control block through AXI-Lite tasks. The
+bitstream was built with Vivado 2024.2 for the XCZU9EG and loaded over JTAG
+while the board's PetaLinux kept running, since the PS configuration
+matches the boot image. Each scenario counts as a pass only if completion,
+trap, blocking, the reported fingerprint, the delivered-word count where
+relevant, the result word and the message all match the expected outcome.
+
+\section{Results}
+
+\subsection{Enforcement}
+
+\begin{table*}[t]
+\centering
+\small
+\caption{Scenarios, identical in simulation and on the board.
+``Delivered'' counts fetched words that reached the decoder; clocks are
+from simulation, which stops at completion.}
+\label{tab:scen}
+\begin{tabular}{@{}llllrrl@{}}
+\toprule
+ & Program & Keyring & Outcome (sim = board) & Delivered & Clocks & Result \\
+\midrule
+T1 & standard \texttt{hello} & empty & runs & 1,841 & 7,670 & 0x140FF2B9 \\
+T2 & \texttt{hello} for A & A & runs & 1,841 & 7,670 & 0x140FF2B9 \\
+T3 & standard \texttt{hello} & A & blocked & 0 & 4 & -- \\
+T4 & \texttt{hello} for A & empty & trap & 2 & 5 & -- \\
+T5 & \texttt{hello} for B & A & blocked (wrong FP) & 0 & 4 & -- \\
+T6 & \texttt{malware} for A & A & runs (malware) & 161 & 724 & 0xBADC0DE5 \\
+T7 & \texttt{malware} for A & B (rotated) & blocked (wrong FP) & 0 & 4 & -- \\
+T8 & \texttt{hello} for A & A, B's registers & runs & 1,841 & 7,670 & 0x140FF2B9 \\
+T9 & standard \texttt{hello} & FP only, window 8 & blocked & 7 & 35 & -- \\
+\bottomrule
+\end{tabular}
+\end{table*}
+
+All nine scenarios (Table~\ref{tab:scen}) passed in simulation and on the
+ZCU102, with identical counts for every blocked run. Under its own keyring the
+rewritten program (T2) produced the same message and checksum as the
+standard program on a machine with no keyring (T1), so the hardware
+inverts the rewriter exactly, including the register layer across twelve
+live values.
+
+Under an active keyring, a standard binary (T3), a binary from another
+session (T5) and malware from a previous session (T7) were all stopped at
+the reset vector without one of their words reaching the decoder; the core
+trapped four clocks after release. The fetch counter reads two because
+PicoRV32 prefetches the next word, which the guard also blocks. T7 is the
+key-rotation case: a payload prepared under session~A became inert as soon
+as the PS loaded session~B.
+
+In T4 the guard finds no fingerprint, because the fingerprint words are
+themselves opcode-permuted, so the program passes through unmodified and
+traps on its second word: a session binary is useless without its key. T9
+reproduces QEMU's fingerprint-only check, delivering seven words before the
+block; strict mode closes this window.
+
+T6 is not a failure but a boundary: malware rewritten for the current
+session runs. DeadDialect authenticates the dialect, not the program, so
+anyone who can rewrite code with the current session's tables can run it.
+
+\subsection{Cost}
+
+The un-permuter is combinational and sits on the read-data path of the
+fetch, so it adds no cycles. T1, T2 and T8 each completed in 7,670 clocks,
+76.7\,$\mu$s at 100\,MHz, with 1,840 fetches and 1,761 retired
+instructions. 
+
+Table~\ref{tab:util} gives post-route utilization. The whole design uses
+12,631 LUTs (4.6\% of the device), 13,559 flip-flops (2.5\%) and 16 of 912
+36\,Kb block RAM tiles. Most of it is AXI infrastructure. The DeadDialect logic is 1,895 LUTs and
+1,302 flip-flops. Synthesis absorbed the un-permuter into the control block,
+whose cost is dominated by the 1,056 table flip-flops and the AXI readback
+multiplexer over 160 table entries. The guard itself is 67 LUTs and 44
+flip-flops. Distributed-RAM or write-only tables would shrink the control block.
+
+\begin{table}[t]
+\centering
+\small
+\caption{Post-route utilization on the XCZU9EG.}
+\label{tab:util}
+\begin{tabular}{@{}lrr@{}}
+\toprule
+Block & LUTs & FFs \\
+\midrule
+AXI SmartConnect & 9,489 & 11,450 \\
+AXI BRAM controller, reset, BRAM & 226 & 214 \\
+PicoRV32 core & 1,026 & 591 \\
+\texttt{dd\_ctrl\_axil} with \texttt{dd\_remap} & 1,819 & 1,258 \\
+\texttt{dd\_fp\_guard} & 67 & 44 \\
+Adapter glue & 9 & 2 \\
+\midrule
+Total & 12,631 & 13,559 \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+The design meets timing at 100\,MHz with a worst setup slack of 4.246\,ns
+and no hold violations. The critical path ends at the core's
+\texttt{reg\_out} register, a 5.35\,ns path through twelve logic levels. The
+remapping logic therefore does not limit the clock in this design.
+
+\section{Discussion}
+\label{sec:disc}
+
+\paragraph{What the register layer does.} In T8, session~A's opcode
+table and fingerprint with session~B's register table still give the
+correct result. This is not a defect: renaming registers consistently
+across a whole program, with the calling-convention registers frozen,
+preserves its meaning, in QEMU as on the FPGA. What stops a whole foreign
+program is the fingerprint and the opcode layer. The register layer
+matters only where code from two dialects meets, such as a fragment
+injected into a running session program, and its 65 bits should be
+evaluated on that case rather than against whole binaries.
+
+\paragraph{Strict versus windowed checking.} QEMU tolerates up to seven
+instructions of an unfingerprinted program; on a real core those retire with
+full effect before the trap. Since the fingerprint is always at the reset
+vector, strict mode costs nothing and delivers zero foreign words.
+
+\paragraph{Limitations.} The fingerprint is checked once, at the reset
+vector, so it authenticates the image the core boots, not every later
+fetch. Code injected into a running session program is constrained only by
+the opcode and register layers, and the opcode layer permutes only twelve
+classes; the fingerprint words themselves are in every session binary and
+are not secret from anyone who can read one. Code-reuse attacks run correctly
+encoded session instructions and are unaffected. The permutations are drawn from Python's
+general-purpose generator seeded with the session seed; deriving them with
+a cryptographic function would remove a known weakness of ISR in
+practice~\cite{sovarel05}. The system-call layer is not implemented here,
+because the bare-metal core has no kernel, and compressed instructions are
+disabled because the rewriter does not yet handle them.
+
+\section{Related Work}
+
+Instruction set randomization was introduced against code injection with
+XOR keys~\cite{kc03} and emulation~\cite{barrantes03}; weak randomization
+can be broken incrementally~\cite{sovarel05}, and ASIST~\cite{asist}
+decrypts instructions in hardware on fetch. DeadDialect instead permutes
+the structure of the encoding (opcode classes, register fields and
+system-call numbers), rotates it every session, and carries an explicit
+fingerprint that rejects a foreign binary before it executes. This paper is
+the first hardware enforcement of that scheme.
+
+\section{Conclusion}
+
+We moved DeadDialect's ISA remapping from an emulator onto the fetch path
+of a RISC-V core on a ZCU102, with a keyring that the Arm processor
+rewrites each session and a seed-to-session flow shared with QEMU. Across
+nine scenarios, identical in simulation and on hardware, session programs
+ran at no cycle cost while standard, foreign-session and stale malware
+binaries were stopped before any instruction was decoded. Next steps are a
+CVA6 port with Linux and the system-call layer, per-fetch authentication,
+and cryptographic derivation of the permutations.
+
+\begin{thebibliography}{9}\footnotesize\setlength{\itemsep}{0pt}
+\bibitem{kc03} G.~S. Kc, A.~D. Keromytis, and V.~Prevelakis,
+``Countering code-injection attacks with instruction-set randomization,''
+in \emph{Proc.\ ACM CCS}, 2003.
+\bibitem{barrantes03} E.~G. Barrantes, D.~H. Ackley, S.~Forrest,
+T.~S. Palmer, D.~Stefanovi\'c, and D.~D. Zovi, ``Randomized instruction set
+emulation to disrupt binary code injection attacks,'' in \emph{Proc.\ ACM
+CCS}, 2003.
+\bibitem{sovarel05} A.~N. Sovarel, D.~Evans, and N.~Paul, ``Where's the
+FEEB? The effectiveness of instruction set randomization,'' in \emph{Proc.\
+USENIX Security}, 2005.
+\bibitem{asist} A.~Papadogiannakis, L.~Loutsis, V.~Papaefstathiou, and
+S.~Ioannidis, ``ASIST: Architectural support for instruction set
+randomization,'' in \emph{Proc.\ ACM CCS}, 2013.
+\bibitem{shacham07} H.~Shacham, ``The geometry of innocent flesh on the
+bone: Return-into-libc without function calls (on the x86),'' in
+\emph{Proc.\ ACM CCS}, 2007.
+\bibitem{qemu} F.~Bellard, ``QEMU, a fast and portable dynamic
+translator,'' in \emph{Proc.\ USENIX ATC}, 2005.
+\bibitem{picorv32} C.~Wolf, ``PicoRV32: A size-optimized RISC-V CPU,''
+\url{https://github.com/YosysHQ/picorv32}.
+\bibitem{cva6} F.~Zaruba and L.~Benini, ``The cost of application-class
+processing: Energy and performance analysis of a Linux-ready 1.7-GHz 64-bit
+RISC-V core in 22-nm FDSOI technology,'' \emph{IEEE Trans.\ VLSI Systems},
+vol.~27, no.~11, 2019.
+\end{thebibliography}
+
+\end{document}
